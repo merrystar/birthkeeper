@@ -49,6 +49,8 @@ tests/roundtrip.sh
 ```sh
 birthkeeper pack    <folder> <name.sparseimage> [--via <staging-dir>] [--verify-content]
 birthkeeper unpack  <name.sparseimage> <dest-parent> [--merge]
+birthkeeper mount   <name.sparseimage> [--shadow [<file>]] [--verify]
+birthkeeper unmount <name.sparseimage> [--rm-shadow]
 birthkeeper restore <src> <dst>
 birthkeeper verify  <src> <dst> [--verify-content]
 ```
@@ -84,6 +86,17 @@ and verifies. If a folder with the same name already exists it stops, unless `--
    as `name (from archive).ext` (then `(from archive 2)`, …).
 
 Files that exist only in the destination are not touched.
+
+### mount / unmount
+
+- `mount`: mounts the image in Finder (passes `-noverify` by default; add `--verify` to let
+  `hdiutil` verify it). A locked image mounts read-only by default. With `--shadow [<file>]`,
+  the image mounts **read-write** while leaving the original image untouched: all writes go to
+  a shadow file on the local disk (defaults to `~/Library/Caches/birthkeeper/<name>.shadow`).
+  If that shadow file already exists, it is reused so previous writes persist. Handy for apps
+  like Final Cut Pro that need write access to open a library.
+- `unmount`: finds the mounted image via `hdiutil info` and detaches it. With `--rm-shadow`,
+  also deletes the associated shadow file; without it, the shadow file is kept.
 
 ### restore / verify
 

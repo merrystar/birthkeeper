@@ -11,12 +11,16 @@
 ```sh
 birthkeeper pack    <폴더> <이름.sparseimage> [--via <임시 폴더>] [--verify-content]
 birthkeeper unpack  <이름.sparseimage> <넣을 곳> [--merge]
+birthkeeper mount   <이름.sparseimage> [--shadow [<파일>]] [--verify]
+birthkeeper unmount <이름.sparseimage> [--rm-shadow]
 birthkeeper restore <원본> <사본>
 birthkeeper verify  <원본> <사본> [--verify-content]
 ```
 
 - `pack`: 새 이미지 만들기 → `ditto` 복사 → 만든 날짜 복원 → 검사 → compact → 잠금
 - `unpack`: 읽기 전용으로 붙여 꺼내기 → 만든 날짜 복원 → 검사
+- `mount`: 이미지를 Finder에 바로 마운트(`--shadow`를 붙이면 원본은 안 건드리고 로컬 섀도우 파일에 변경분만 써서 읽기·쓰기로 열기)
+- `unmount`: `hdiutil info`로 마운트된 이미지를 찾아 추출(`--rm-shadow`를 붙이면 연결된 섀도우 파일도 함께 삭제)
 - `restore`: 이미 있는 사본에 원본의 만든 날짜만 다시 써 넣기
 - `verify`: 비교만 한다(다른 것이 있으면 exit 1)
 
@@ -29,6 +33,7 @@ birthkeeper verify  <원본> <사본> [--verify-content]
 - `unpack` 넣을 곳에 같은 이름 폴더가 이미 있으면:
   - 기본: 아무것도 하지 않고 멈춘다.
   - `--merge`: 있는 폴더에 더해 넣는다. **덮어쓰지 않는다.** ① 없는 파일은 복사 ② 같은 경로에 내용까지 같은 파일은 그대로 둔다 ③ 같은 경로인데 내용이 다르면 이미지 쪽을 `이름 (from archive).확장자`(이미 있으면 `(from archive 2)` …)로 옆에 둔다. 넣을 곳에만 있는 파일은 건드리지 않는다. 처리 결과와 `(from archive)` 목록을 출력한다.
+- `mount <이미지> --shadow [<파일>] [--verify]`: 잠긴 이미지라도 원본을 전혀 건드리지 않고 **읽기·쓰기**로 마운트한다(기본은 `-noverify`, `--verify`를 붙이면 `hdiutil` 검증 수행). 모든 쓰기·캐시는 로컬 섀도우 파일(생략 시 `~/Library/Caches/birthkeeper/<이름>.shadow`)에 기록되며, 섀도우 파일이 이미 있으면 거기에 이어서 붙는다. Final Cut Pro처럼 쓰기 권한이 있어야 열리는 라이브러리를 잠깐 열어 볼 때 쓴다. 다 쓴 뒤 `unmount <이미지> --rm-shadow`로 추출과 섀도우 삭제를 한 번에 끝낼 수 있다(`--rm-shadow`가 없으면 섀도우 파일은 남긴다).
 - `pack`은 다 만든 이미지를 **잠근다**(Finder 「잠금」, `chflags uchg`). 잠긴 이미지는 더블클릭해도 **읽기 전용**으로 열려 실수로 바뀌지 않는다(잠그지 않은 sparseimage는 더블클릭하면 읽기·쓰기로 열린다). 안에 더 넣을 때만 `chflags nouchg <이미지>`로 푼다.
 
 ## 검사하는 것

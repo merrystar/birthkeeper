@@ -10,6 +10,13 @@
 //   unpack  <image.sparseimage> <destparent> [--merge]
 //           image -> folder inside destparent (--merge: add into an existing folder,
 //           never overwrite).
+//   mount   <image.sparseimage> [--shadow [<file>]] [--verify]
+//           mount an image in Finder (--shadow: mount read-write with changes written to a
+//           shadow file on the local disk, leaving the original image untouched; --verify:
+//           let hdiutil verify the image instead of passing -noverify).
+//   unmount <image.sparseimage> [--rm-shadow]
+//           detach a mounted image found via `hdiutil info` (--rm-shadow: also delete its
+//           shadow file if it was mounted with one).
 //   restore <src> <dst>
 //           copy creation times from the src tree onto the dst tree.
 //   verify  <src> <dst> [--verify-content]
@@ -496,11 +503,153 @@ func unpack(_ image: String, _ destParent: String, merging: Bool) {
     log("unpack OK: \(dst)")
 }
 
+/// Default shadow path under ~/Library/Caches/birthkeeper/<stem>.shadow (on the internal SSD).
+func defaultShadowPath(for image: String) -> String {
+    let base = (image as NSString).lastPathComponent
+    let stem =
+        base.hasSuffix(".sparseimage")
+        ? String(base.dropLast(".sparseimage".count))
+        : (base as NSString).deletingPathExtension
+    let cacheDir = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Caches/birthkeeper").path
+    return cacheDir + "/" + stem + ".shadow"
+}
+
+/// Extract mount points from `hdiutil attach -plist` output.
+func parseMountPoints(_ plistXML: String) -> [String] {
+    guard let data = plistXML.data(using: .utf8),
+        let plist = try? PropertyListSerialization.propertyList(
+            from: data, options: [], format: nil) as? [String: Any],
+        let entities = plist["system-entities"] as? [[String: Any]]
+    else { return [] }
+    return entities.compactMap { $0["mount-point"] as? String }
+}
+
+/// Mount an image for interactive use in Finder / apps.
+/// Case 1 (no --shadow): mounts normally (read-only if the image is locked).
+/// Case 2 (--shadow [file]): mounts read-write while keeping the original image untouched;
+///   all writes go to the shadow file (defaults to ~/Library/Caches/birthkeeper/<name>.shadow).
+///   If the shadow file already exists, hdiutil reuses it and preserves previous changes.
+func mountImage(_ imageIn: String, shadow: String?, verifyImage: Bool) {
+    let image = URL(fileURLWithPath: imageIn).standardizedFileURL.path
+    guard FileManager.default.fileExists(atPath: image) else { die("not found: \(image)") }
+
+    var args = ["/usr/bin/hdiutil", "attach", "-plist"]
+    if !verifyImage { args.append("-noverify") }
+    if let shadowPath = shadow {
+        let resolved = URL(fileURLWithPath: shadowPath).standardizedFileURL.path
+        let parent = (resolved as NSString).deletingLastPathComponent
+        do {
+            try FileManager.default.createDirectory(
+                atPath: parent, withIntermediateDirectories: true)
+        } catch {
+            die("cannot create shadow directory \(parent): \(error)")
+        }
+        let reusing = FileManager.default.fileExists(atPath: resolved)
+        args += ["-shadow", resolved]
+        log("mount (read-write via shadow): \(image)")
+        log("\(reusing ? "reusing existing shadow file" : "shadow file"): \(resolved)")
+    } else {
+        log("mount: \(image)")
+    }
+
+    let xml = run(args + [image], capture: true)
+    let points = parseMountPoints(xml)
+    for mp in points {
+        log("mounted at: \(mp)")
+        print(mp)
+    }
+    if let shadowPath = shadow {
+        let resolved = URL(fileURLWithPath: shadowPath).standardizedFileURL.path
+        log("when done: birthkeeper unmount \"\(image)\" --rm-shadow")
+        log("  (or manually: hdiutil detach \"\(points.first ?? image)\" && rm \"\(resolved)\")")
+    }
+}
+
+struct AttachedImage {
+    var imagePath: String
+    var shadowPath: String?
+    var devEntry: String
+}
+
+/// Normalize a path for reliable comparison across NFC/NFD (e.g. Japanese/Korean filenames)
+/// and symlinks.
+func canonicalPath(_ path: String) -> String {
+    URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+        .precomposedStringWithCanonicalMapping
+}
+
+/// Parse currently attached disk images from `hdiutil info -plist`.
+func attachedImages() -> [AttachedImage] {
+    let xml = run(["/usr/bin/hdiutil", "info", "-plist"], capture: true)
+    guard let data = xml.data(using: .utf8),
+        let plist = try? PropertyListSerialization.propertyList(
+            from: data, options: [], format: nil) as? [String: Any],
+        let images = plist["images"] as? [[String: Any]]
+    else { return [] }
+
+    var out: [AttachedImage] = []
+    for img in images {
+        guard let imgPath = img["image-path"] as? String else { continue }
+        let entities = img["system-entities"] as? [[String: Any]] ?? []
+        guard let dev = entities.compactMap({ $0["dev-entry"] as? String }).first else { continue }
+        out.append(
+            AttachedImage(
+                imagePath: imgPath, shadowPath: img["shadow-path"] as? String,
+                devEntry: dev))
+    }
+    return out
+}
+
+/// Detach an attached image identified by its .sparseimage path.
+/// Case 1 (no --rm-shadow): detaches the volume and leaves any shadow file intact.
+/// Case 2 (--rm-shadow): detaches the volume and deletes its shadow file. If the image is
+///   already detached, still deletes the default shadow file if one exists.
+func unmountImage(_ imageIn: String, removeShadow: Bool) {
+    let target = canonicalPath(imageIn)
+    let matches = attachedImages().filter { canonicalPath($0.imagePath) == target }
+    let defShadow = defaultShadowPath(for: imageIn)
+
+    guard let match = matches.first else {
+        if removeShadow && FileManager.default.fileExists(atPath: defShadow) {
+            do {
+                try FileManager.default.removeItem(atPath: defShadow)
+                log("already detached; removed shadow file: \(defShadow)")
+                return
+            } catch {
+                die("already detached, and failed to remove shadow file \(defShadow): \(error)")
+            }
+        }
+        die("not mounted: \(imageIn)")
+    }
+
+    log("unmount: \(match.imagePath) (\(match.devEntry))")
+    run(["/usr/bin/hdiutil", "detach", match.devEntry], capture: true)
+
+    if let sp = match.shadowPath {
+        if removeShadow {
+            do {
+                try FileManager.default.removeItem(atPath: sp)
+                log("removed shadow file: \(sp)")
+            } catch {
+                die("detached, but failed to remove shadow file \(sp): \(error)")
+            }
+        } else if canonicalPath(sp) == canonicalPath(defShadow) {
+            log("shadow file kept: \(sp)  (re-run with --rm-shadow to delete it)")
+        } else {
+            log("shadow file kept: \(sp)  (delete with: rm \"\(sp)\")")
+        }
+    }
+    log("unmount OK")
+}
+
 // MARK: - main
 
 let usage = """
     usage: birthkeeper pack    <srcdir> <image.sparseimage> [--via <stagedir>] [--verify-content]
            birthkeeper unpack  <image.sparseimage> <destparent> [--merge]
+           birthkeeper mount   <image.sparseimage> [--shadow [<file>]] [--verify]
+           birthkeeper unmount <image.sparseimage> [--rm-shadow]
            birthkeeper restore <src> <dst>
            birthkeeper verify  <src> <dst> [--verify-content]
     """
@@ -508,6 +657,10 @@ let usage = """
 var a = Array(CommandLine.arguments.dropFirst())
 var via: String? = nil
 var merging = false
+var useShadow = false
+var shadowFile: String? = nil
+var verifyMount = false
+var removeShadow = false
 if let i = a.firstIndex(of: "--via") {
     guard i + 1 < a.count else { die(usage, code: 2) }
     via = a[i + 1]
@@ -515,6 +668,23 @@ if let i = a.firstIndex(of: "--via") {
 }
 if let i = a.firstIndex(of: "--merge") {
     merging = true
+    a.remove(at: i)
+}
+if let i = a.firstIndex(of: "--verify") {
+    verifyMount = true
+    a.remove(at: i)
+}
+if let i = a.firstIndex(of: "--shadow") {
+    useShadow = true
+    if i + 1 < a.count && !a[i + 1].hasPrefix("-") && a.count >= 4 {
+        shadowFile = a[i + 1]
+        a.removeSubrange(i...(i + 1))
+    } else {
+        a.remove(at: i)
+    }
+}
+if let i = a.firstIndex(of: "--rm-shadow") {
+    removeShadow = true
     a.remove(at: i)
 }
 if let i = a.firstIndex(of: "--verify-content") {
@@ -525,14 +695,32 @@ if let i = a.firstIndex(of: "--verify-content") {
     a.remove(at: i)
 }
 
-guard a.count == 3 else { die(usage, code: 2) }
-if via != nil && a[0] != "pack" { die("--via is only for pack", code: 2) }
-if merging && a[0] != "unpack" { die("--merge is only for unpack", code: 2) }
+if via != nil && a.first != "pack" { die("--via is only for pack", code: 2) }
+if merging && a.first != "unpack" { die("--merge is only for unpack", code: 2) }
+if useShadow && a.first != "mount" { die("--shadow is only for mount", code: 2) }
+if verifyMount && a.first != "mount" { die("--verify is only for mount", code: 2) }
+if removeShadow && a.first != "unmount" { die("--rm-shadow is only for unmount", code: 2) }
 
-switch a[0] {
-case "pack": pack(a[1], a[2], via: via)
-case "unpack": unpack(a[1], a[2], merging: merging)
-case "restore": restore(a[1], a[2])
-case "verify": exit(verify(a[1], a[2]) ? 0 : 1)
-default: die(usage, code: 2)
+switch a.first {
+case "mount":
+    guard a.count == 2 else { die(usage, code: 2) }
+    let shadow = useShadow ? (shadowFile ?? defaultShadowPath(for: a[1])) : nil
+    mountImage(a[1], shadow: shadow, verifyImage: verifyMount)
+case "unmount":
+    guard a.count == 2 else { die(usage, code: 2) }
+    unmountImage(a[1], removeShadow: removeShadow)
+case "pack":
+    guard a.count == 3 else { die(usage, code: 2) }
+    pack(a[1], a[2], via: via)
+case "unpack":
+    guard a.count == 3 else { die(usage, code: 2) }
+    unpack(a[1], a[2], merging: merging)
+case "restore":
+    guard a.count == 3 else { die(usage, code: 2) }
+    restore(a[1], a[2])
+case "verify":
+    guard a.count == 3 else { die(usage, code: 2) }
+    exit(verify(a[1], a[2]) ? 0 : 1)
+default:
+    die(usage, code: 2)
 }
