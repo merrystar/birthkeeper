@@ -5,7 +5,7 @@ set -euo pipefail
 
 HERE=${0:A:h}
 T=$(mktemp -d -t birthkeeper-test)
-trap 'for m in $T/mnt*(N); do hdiutil detach -quiet $m 2>/dev/null || true; done; chflags -R nouchg $T 2>/dev/null; rm -rf $T' EXIT
+trap 'for m in $T/mnt*(N); do hdiutil detach -quiet $m 2>/dev/null || true; done; chflags -R nouchg $T 2>/dev/null; chmod -RN $T 2>/dev/null; chmod -R u+w $T 2>/dev/null; rm -rf $T' EXIT
 B=$T/birthkeeper
 swiftc -O -o $B $HERE/../birthkeeper.swift
 
@@ -63,5 +63,38 @@ $B unpack $T/direct.sparseimage $T/out1 --merge
 # 5. verify catches a changed creation date
 SetFile -d '01/01/2025 00:00:00' "$D/하위 폴더/한글 파일.sh"
 if $B verify "$S" "$D" 2>/dev/null; then fail "verify missed a changed birth date"; fi
+
+# 6. metadata of folders, locked items and ACLs survives pack, unpack and unpack --merge
+S2=$T/src/meta
+mkdir -p $S2/{tagged,mode/readonly,locked,acl}
+for d in tagged mode mode/readonly locked acl; do print data > $S2/$d/f.txt; done
+xattr -w com.apple.metadata:_kMDItemUserTags '("Red\n6")' $S2/tagged
+xattr -w com.apple.quarantine '0081;5f000000;Safari;' $S2/tagged
+chflags hidden $S2/tagged
+chmod +a "everyone deny delete" $S2/acl/f.txt
+chmod +a "everyone deny delete,writeattr,add_file" $S2/acl
+for p in locked/f.txt locked mode; do SetFile -d '01/02/2020 03:04:05' $S2/$p; done
+chmod 555 $S2/mode/readonly; chmod 775 $S2/mode
+chflags uchg $S2/locked/f.txt $S2/locked
+$B pack $S2 $T/meta.sparseimage
+mkdir -p $T/out2 $T/out3/meta
+$B unpack $T/meta.sparseimage $T/out2
+$B unpack $T/meta.sparseimage $T/out3 --merge
+for o in $T/out2/meta $T/out3/meta; do
+  # Checked without birthkeeper's own verify.
+  [[ $(xattr $o/tagged) == *_kMDItemUserTags*quarantine* ]] || fail "folder xattrs lost: $o"
+  [[ $(stat -f %Sf $o/tagged) == *hidden* ]] || fail "folder hidden flag lost: $o"
+  [[ $(stat -f %Lp $o/mode) == 775 ]] || fail "folder mode lost: $o"
+  [[ $(stat -f %Lp $o/mode/readonly) == 555 ]] || fail "read-only folder mode lost: $o"
+  [[ $(stat -f %Sf $o/locked) == *uchg* && $(stat -f %Sf $o/locked/f.txt) == *uchg* ]] || fail "lock lost: $o"
+  [[ $(birth $o/locked) == 2020-01-02 && $(birth $o/locked/f.txt) == 2020-01-02 ]] || fail "birth date of locked item lost: $o"
+  [[ $(ls -lde $o/acl) == *"deny add_file,delete,writeattr"* && $(ls -le $o/acl/f.txt) == *"deny delete"* ]] || fail "ACL lost: $o"
+done
+
+# 7. a failed command does not leave its image mounted
+mkdir $T/two; mkdir $T/two/{a,b}
+hdiutil create -quiet -srcfolder $T/two -fs APFS -format UDRO $T/two.dmg
+if $B unpack $T/two.dmg $T/out1 2>/dev/null; then fail "unpack accepted an image with two folders"; fi
+if hdiutil info | grep -qF $T/; then fail "image left mounted"; fi
 
 print "all tests passed"

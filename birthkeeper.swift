@@ -20,7 +20,7 @@
 //   restore <src> <dst>
 //           copy creation times from the src tree onto the dst tree.
 //   verify  <src> <dst> [--verify-content]
-//           compare trees (type, size, mode, flags, mtime, birth, xattr names).
+//           compare trees (type, size, mode, flags, mtime, birth, xattr names, ACL).
 //
 // --verify-content also byte-compares every file, bypassing the cache.
 
@@ -29,8 +29,15 @@ import Foundation
 
 // MARK: - helpers
 
+/// Mount point of the image attached by attach(), so that die() does not leave it mounted.
+var attachedMount: String? = nil
+
 func die(_ msg: String, code: Int32 = 1) -> Never {
     FileHandle.standardError.write((msg + "\n").data(using: .utf8)!)
+    if let mnt = attachedMount {
+        attachedMount = nil  // detach() may call die() again
+        detach(mnt)
+    }
     exit(code)
 }
 
@@ -64,6 +71,7 @@ struct Entry {
     var mtime: timespec
     var birth: timespec
     var xattrs: [String]
+    var acl: String  // empty: no ACL
 }
 
 func lstatEntry(_ path: String) -> Entry? {
@@ -72,7 +80,22 @@ func lstatEntry(_ path: String) -> Entry? {
     return Entry(
         type: st.st_mode & S_IFMT, size: st.st_size, mode: st.st_mode & 0o7777,
         flags: st.st_flags, mtime: st.st_mtimespec, birth: st.st_birthtimespec,
-        xattrs: xattrNames(path))
+        xattrs: xattrNames(path), acl: aclText(path))
+}
+
+func aclText(_ path: String) -> String {
+    guard let acl = acl_get_link_np(path, ACL_TYPE_EXTENDED) else { return "" }
+    defer { acl_free(UnsafeMutableRawPointer(acl)) }
+    guard let text = acl_to_text(acl, nil) else { return "" }
+    defer { acl_free(text) }
+    return String(cString: text)
+}
+
+/// Copy the ACL of from (if it has one) onto to, without following symlinks.
+func copyACL(_ from: String, _ to: String) -> Bool {
+    guard let acl = acl_get_link_np(from, ACL_TYPE_EXTENDED) else { return true }
+    defer { acl_free(UnsafeMutableRawPointer(acl)) }
+    return acl_set_link_np(to, ACL_TYPE_EXTENDED, acl) == 0
 }
 
 func xattrNames(_ path: String) -> [String] {
@@ -108,12 +131,27 @@ func setTime(_ path: String, _ attr: Int32, _ ts: timespec) -> Bool {
     return setattrlist(path, &attrs, &t, MemoryLayout<timespec>.size, UInt32(FSOPT_NOFOLLOW)) == 0
 }
 
+/// Run body with the lock flags (uchg, uappnd) of path cleared, then put them back. A locked
+/// item refuses changes to its times and ACL.
+func withUnlocked(_ path: String, _ body: () -> Bool) -> Bool {
+    var st = stat()
+    guard lstat(path, &st) == 0 else { return false }
+    let locks = st.st_flags & UInt32(UF_IMMUTABLE | UF_APPEND)
+    guard locks != 0 else { return body() }
+
+    guard lchflags(path, st.st_flags & ~locks) == 0 else { return false }
+    let ok = body()
+    return lchflags(path, st.st_flags) == 0 && ok
+}
+
 /// Copy times from s onto path. ditto keeps file mtimes but not symlink mtimes, so links get
 /// their mtime set too. The mtime goes first: an mtime older than the birth time drags the
 /// birth time down with it, so the birth time is written last.
 func setBirth(_ path: String, _ s: Entry) -> Bool {
-    if s.type == S_IFLNK && !setTime(path, ATTR_CMN_MODTIME, s.mtime) { return false }
-    return setTime(path, ATTR_CMN_CRTIME, s.birth)
+    withUnlocked(path) {
+        if s.type == S_IFLNK && !setTime(path, ATTR_CMN_MODTIME, s.mtime) { return false }
+        return setTime(path, ATTR_CMN_CRTIME, s.birth)
+    }
 }
 
 func folderBytes(_ root: String) -> Int64 {
@@ -131,7 +169,26 @@ func fileSize(_ path: String) -> Int64 {
 
 // MARK: - commands
 
-func restore(_ src: String, _ dst: String) {
+/// Copy a whole tree with ditto, then write back what ditto cannot: birth times, and ACLs.
+/// ditto renames every file into place, which an ACL that denies delete forbids, so ACLs are
+/// left out of the copy and set at the end, deepest entries first (a parent's ACL may close it).
+func copyTree(_ src: String, _ dst: String) -> Bool {
+    run(["/usr/bin/ditto", "--noacl", src, dst])
+    var good = restore(src, dst)
+    for rel in walk(src).reversed() {
+        let from = join(src, rel)
+        let to = join(dst, rel)
+        guard !aclText(from).isEmpty else { continue }
+        if !withUnlocked(to, { copyACL(from, to) }) {
+            good = false
+            log("cannot set ACL: \(to)")
+        }
+    }
+    return good
+}
+
+@discardableResult
+func restore(_ src: String, _ dst: String) -> Bool {
     var ok = 0
     var failed = 0
     var missing = 0
@@ -153,11 +210,37 @@ func restore(_ src: String, _ dst: String) {
     }
 
     log("restore: set \(ok), failed \(failed), missing in dst \(missing)")
-    if failed > 0 || missing > 0 { exit(1) }
+    return failed == 0 && missing == 0
 }
 
 /// Set by --verify-content (pack, verify): also byte-compare every file, uncached.
 var verifyContent = false
+
+/// Metadata differences between a source entry and its copy, one line each.
+func differences(_ s: Entry, _ d: Entry, _ name: String) -> [String] {
+    guard s.type == d.type else { return ["type: \(name)"] }
+
+    var out: [String] = []
+    if s.type == S_IFREG && s.size != d.size { out.append("size: \(name)") }
+    if s.mode != d.mode { out.append("mode: \(name)") }
+
+    // UF_TRACKED is the system's own document-tracking mark; copyfile leaves it out on purpose.
+    let flagMask = UInt32(UF_SETTABLE) & ~UInt32(UF_TRACKED)
+    if (s.flags & flagMask) != (d.flags & flagMask) { out.append("flags: \(name)") }
+
+    // A folder's mtime changes whenever something is written in it; only check files and links.
+    // Compare whole seconds: HFS+ keeps only seconds.
+    if s.type != S_IFDIR && s.mtime.tv_sec != d.mtime.tv_sec { out.append("mtime: \(name)") }
+    if s.birth.tv_sec != d.birth.tv_sec { out.append("birth: \(name)") }
+    if s.xattrs != d.xattrs { out.append("xattr: \(name) \(s.xattrs) vs \(d.xattrs)") }
+    if s.acl != d.acl { out.append("acl: \(name)") }
+    return out
+}
+
+func logProblems(_ problems: [String]) {
+    for p in problems.prefix(30) { log("  " + p) }
+    if problems.count > 30 { log("  ... and \(problems.count - 30) more") }
+}
 
 @discardableResult
 func verify(_ src: String, _ dst: String) -> Bool {
@@ -185,32 +268,12 @@ func verify(_ src: String, _ dst: String) -> Bool {
             bytes += Int64(s.size)
         }
 
-        if s.type != d.type {
-            problems.append("type: \(name)")
-            continue
-        }
-
-        if s.type == S_IFREG && s.size != d.size {
-            problems.append("size: \(name)")
-        } else if verifyContent && s.type == S_IFREG
+        problems += differences(s, d, name)
+        if verifyContent && s.type == S_IFREG && s.type == d.type && s.size == d.size
             && !sameContent(join(src, rel), join(dst, rel), noCache: true)
         {
             problems.append("content: \(name)")
         }
-        if s.mode != d.mode { problems.append("mode: \(name)") }
-
-        // Directory flags and mtime change while children are written; only check them on
-        // files and links.
-        if s.type != S_IFDIR {
-            if (s.flags & UInt32(UF_SETTABLE)) != (d.flags & UInt32(UF_SETTABLE)) {
-                problems.append("flags: \(name)")
-            }
-            // Compare whole seconds: HFS+ keeps only seconds.
-            if s.mtime.tv_sec != d.mtime.tv_sec { problems.append("mtime: \(name)") }
-        }
-
-        if s.birth.tv_sec != d.birth.tv_sec { problems.append("birth: \(name)") }
-        if s.xattrs != d.xattrs { problems.append("xattr: \(name) \(s.xattrs) vs \(d.xattrs)") }
     }
 
     // Volume housekeeping folders exist only in the image.
@@ -221,8 +284,7 @@ func verify(_ src: String, _ dst: String) -> Bool {
 
     let gb = String(format: "%.2f GB", Double(bytes) / 1e9)
     log("verify: files \(files), dirs \(dirs), links \(links), \(gb), problems \(problems.count)")
-    for p in problems.prefix(30) { log("  " + p) }
-    if problems.count > 30 { log("  ... and \(problems.count - 30) more") }
+    logProblems(problems)
     return problems.isEmpty
 }
 
@@ -234,10 +296,12 @@ func attach(_ image: String, readonly: Bool) -> String {
     var args = ["/usr/bin/hdiutil", "attach", "-nobrowse", "-noautoopen", "-mountpoint", mnt]
     if readonly { args.append("-readonly") }
     run(args + [image], capture: true)
+    attachedMount = mnt
     return mnt
 }
 
 func detach(_ mnt: String) {
+    attachedMount = nil
     run(["/usr/bin/hdiutil", "detach", mnt], capture: true)
     try? FileManager.default.removeItem(atPath: mnt)
 }
@@ -280,9 +344,8 @@ func pack(_ srcIn: String, _ image: String, via: String?) {
     let mnt = attach(work, readonly: false)
     let dst = mnt + "/" + name
     log("copying with ditto ...")
-    run(["/usr/bin/ditto", src, dst])
-    restore(src, dst)
-    let good = verify(src, dst)
+    let copied = copyTree(src, dst)
+    let good = verify(src, dst) && copied
     detach(mnt)
     run(["/usr/bin/hdiutil", "compact", "-quiet", work])
     if !good {
@@ -375,15 +438,32 @@ func sameContent(_ a: String, _ b: String, noCache: Bool = false, progress: Bool
     }
 }
 
-/// Copy one file or symlink with all metadata (data, xattrs, ACL, mode, flags, mtime), then the
-/// birth time.
+/// Copy one file or symlink with its data, xattrs, mode, flags and mtime, then the birth time and
+/// the ACL. The ACL goes last because it may forbid the other changes.
 func copyItem(_ from: String, _ to: String, _ s: Entry) -> Bool {
-    let flags = copyfile_flags_t(COPYFILE_ALL | COPYFILE_NOFOLLOW | COPYFILE_EXCL)
+    let flags = copyfile_flags_t(
+        COPYFILE_DATA | COPYFILE_XATTR | COPYFILE_STAT | COPYFILE_NOFOLLOW | COPYFILE_EXCL)
     guard copyfile(from, to, nil, flags) == 0 else {
         log("copy failed: \(to) (\(String(cString: strerror(errno))))")
         return false
     }
-    return setBirth(to, s)
+    guard setBirth(to, s), withUnlocked(to, { copyACL(from, to) }) else {
+        log("copied, but cannot set birth or ACL: \(to)")
+        return false
+    }
+    return true
+}
+
+/// Give a new folder everything the original has: xattrs (tags, Finder info, quarantine ...),
+/// mode, flags, times and ACL. Call it after the children are written: they change the folder's
+/// mtime, and the mode, a lock or the ACL may forbid adding them.
+func finishFolder(_ from: String, _ to: String, _ s: Entry) -> Bool {
+    let flags = copyfile_flags_t(COPYFILE_XATTR | COPYFILE_STAT | COPYFILE_NOFOLLOW)
+    guard copyfile(from, to, nil, flags) == 0 else { return false }
+    return withUnlocked(to) {
+        setTime(to, ATTR_CMN_MODTIME, s.mtime) && setTime(to, ATTR_CMN_CRTIME, s.birth)
+            && copyACL(from, to)
+    }
 }
 
 /// Same type and same data: identical bytes for files, same target for symlinks.
@@ -406,12 +486,15 @@ func isSame(_ from: String, _ s: Entry, _ to: String, _ d: Entry) -> Bool {
 /// case 2: same path, same type and identical bytes -> left alone.
 /// case 3: same path but different (content or type) -> the copy from the image is saved next
 ///         to it as "(from archive)".
+/// Everything this run wrote is checked against the image at the end. What was already in dest
+/// is not: its metadata belongs to the user.
 func merge(_ src: String, _ dst: String) -> Bool {
     var copied = 0
     var same = 0
     var kept: [String] = []
     var failed = 0
-    var newDirs: [(String, Entry)] = []
+    var newDirs: [(from: String, to: String, entry: Entry)] = []
+    var written: [(to: String, entry: Entry)] = []
 
     for rel in walk(src) where !rel.isEmpty {
         guard let s = lstatEntry(join(src, rel)) else { continue }
@@ -421,12 +504,14 @@ func merge(_ src: String, _ dst: String) -> Bool {
 
         if s.type == S_IFDIR {
             if d == nil {
-                guard mkdir(to, s.mode) == 0 else {
+                // Writable for now, even if the original is not; finishFolder sets the real mode.
+                guard mkdir(to, 0o700) == 0 else {
                     failed += 1
                     log("mkdir failed: \(to)")
                     continue
                 }
-                newDirs.append((to, s))
+                newDirs.append((from, to, s))
+                written.append((to, s))
             } else if d!.type != S_IFDIR {
                 failed += 1
                 log("folder in image but a file in dest, skipped: \(rel)")
@@ -436,7 +521,12 @@ func merge(_ src: String, _ dst: String) -> Bool {
 
         // case 1
         guard let d = d else {
-            if copyItem(from, to, s) { copied += 1 } else { failed += 1 }
+            if copyItem(from, to, s) {
+                copied += 1
+                written.append((to, s))
+            } else {
+                failed += 1
+            }
             continue
         }
 
@@ -450,15 +540,16 @@ func merge(_ src: String, _ dst: String) -> Bool {
         let alt = keepBothName(to)
         if copyItem(from, alt, s) {
             kept.append(String(alt.dropFirst(dst.count + 1)))
+            written.append((alt, s))
         } else {
             failed += 1
         }
     }
 
-    // Directory times last: writing children above changed their mtimes.
-    for (path, s) in newDirs.reversed() {
-        _ = setTime(path, ATTR_CMN_MODTIME, s.mtime)
-        _ = setTime(path, ATTR_CMN_CRTIME, s.birth)
+    // Deepest folders first: finishing a parent may close it.
+    for dir in newDirs.reversed() where !finishFolder(dir.from, dir.to, dir.entry) {
+        failed += 1
+        log("cannot set folder metadata: \(dir.to)")
     }
 
     log(
@@ -466,7 +557,19 @@ func merge(_ src: String, _ dst: String) -> Bool {
             + "failed \(failed)")
     for k in kept.prefix(50) { log("  kept both: \(k)") }
     if kept.count > 50 { log("  ... and \(kept.count - 50) more") }
-    return failed == 0
+
+    var problems: [String] = []
+    for item in written {
+        let name = String(item.to.dropFirst(dst.count + 1))
+        if let d = lstatEntry(item.to) {
+            problems += differences(item.entry, d, name)
+        } else {
+            problems.append("missing: \(name)")
+        }
+    }
+    log("merge check: \(written.count) new files and folders, problems \(problems.count)")
+    logProblems(problems)
+    return failed == 0 && problems.isEmpty
 }
 
 func unpack(_ image: String, _ destParent: String, merging: Bool) {
@@ -493,9 +596,8 @@ func unpack(_ image: String, _ destParent: String, merging: Bool) {
         good = merge(src, dst)
     } else {
         log("unpack: \(src) -> \(dst)")
-        run(["/usr/bin/ditto", src, dst])
-        restore(src, dst)
-        good = verify(src, dst)
+        let copied = copyTree(src, dst)
+        good = verify(src, dst) && copied
     }
 
     detach(mnt)
@@ -717,7 +819,7 @@ case "unpack":
     unpack(a[1], a[2], merging: merging)
 case "restore":
     guard a.count == 3 else { die(usage, code: 2) }
-    restore(a[1], a[2])
+    exit(restore(a[1], a[2]) ? 0 : 1)
 case "verify":
     guard a.count == 3 else { die(usage, code: 2) }
     exit(verify(a[1], a[2]) ? 0 : 1)

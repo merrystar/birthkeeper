@@ -85,7 +85,9 @@ and verifies. If a folder with the same name already exists it stops, unless `--
 3. a file at the same path that differs is kept, and the image's version is saved next to it
    as `name (from archive).ext` (then `(from archive 2)`, …).
 
-Files that exist only in the destination are not touched.
+Files that exist only in the destination are not touched. New files and folders get all of the
+original's metadata and are checked against the image at the end; items that were already in
+the destination keep their own metadata and are not checked.
 
 ### mount / unmount
 
@@ -102,12 +104,11 @@ Files that exist only in the destination are not touched.
 
 - `restore` writes the creation dates of a source tree onto a copy that already exists.
 - `verify` compares type, size, permissions, flags, modification and creation dates (whole
-  seconds) and extended-attribute names, and reports missing and extra entries. File
+  seconds), extended-attribute names and ACLs, and reports missing and extra entries. File
   contents are **not** read unless `--verify-content` is given, which byte-compares every file
   with the cache bypassed. Exit status is 1 if anything differs.
 
-Directory modification dates and flags are not compared (they change while children are
-written).
+Directory modification dates are not compared (they change while children are written).
 
 ## Measurements
 
@@ -141,7 +142,12 @@ receives one sequential copy of the finished image, so it is almost never read f
 - Setting a modification date older than the creation date drags the creation date down
   with it, so the modification date is always written first.
 - macOS adds `com.apple.provenance` to copies; `verify` ignores it so it is not reported
-  as a difference.
+  as a difference. The system's own `tracked` flag is ignored too.
+- The dates and ACL of a locked item cannot be changed, so the copy is unlocked for a moment
+  and locked again.
+- `ditto` stops at a file whose ACL denies delete, so ACLs are left out of the copy and set at
+  the end.
+- Hard links become separate files (Finder does the same).
 - HFS+ stores timestamps in whole seconds (and only until February 2040); APFS stores
   nanoseconds. This is why `verify` compares whole seconds.
 
