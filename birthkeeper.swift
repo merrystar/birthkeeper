@@ -1,8 +1,8 @@
 // birthkeeper: copy folders into/out of sparse disk images without losing creation dates.
 //
 // ditto, cp and hdiutil -srcfolder all reset a file's creation (birth) time to its
-// modification time. birthkeeper copies with ditto and then writes the original
-// creation times back with setattrlist, and verifies the result.
+// modification time, and Finder's "Date Added" to now. birthkeeper copies with ditto and then
+// writes the original creation and added times back with setattrlist, and verifies the result.
 //
 // Commands:
 //   pack    <srcdir> <image.sparseimage> [--via <stagedir>] [--verify-content]
@@ -18,9 +18,9 @@
 //           detach a mounted image found via `hdiutil info` (--rm-shadow: also delete its
 //           shadow file if it was mounted with one).
 //   restore <src> <dst>
-//           copy creation times from the src tree onto the dst tree.
+//           copy creation and added times from the src tree onto the dst tree.
 //   verify  <src> <dst> [--verify-content]
-//           compare trees (type, size, mode, flags, mtime, birth, xattr names, ACL).
+//           compare trees (type, size, mode, flags, mtime, birth, added, xattr names, ACL).
 //
 // --verify-content also byte-compares every file, bypassing the cache.
 
@@ -70,8 +70,30 @@ struct Entry {
     var flags: UInt32
     var mtime: timespec
     var birth: timespec
+    var added: timespec?  // Finder's "Date Added"; nil if the file system has none
     var xattrs: [String]
     var acl: String  // empty: no ACL
+}
+
+/// Finder's "Date Added" (ATTR_CMN_ADDEDTIME): when the item was put into its folder. ditto and
+/// cp set it to now; Finder keeps it for everything inside the item it copies.
+func addedTime(_ path: String) -> timespec? {
+    var attrs = attrlist()
+    attrs.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+    attrs.commonattr =
+        attrgroup_t(ATTR_CMN_RETURNED_ATTRS) | attrgroup_t(bitPattern: ATTR_CMN_ADDEDTIME)
+    var buf = [UInt8](repeating: 0, count: 64)
+    guard getattrlist(path, &attrs, &buf, buf.count, UInt32(FSOPT_NOFOLLOW)) == 0 else {
+        return nil
+    }
+    // Layout: u_int32_t length, attribute_set_t returned, then the time if it was returned.
+    let returned = buf.withUnsafeBytes { $0.load(fromByteOffset: 4, as: attribute_set_t.self) }
+    guard returned.commonattr & attrgroup_t(bitPattern: ATTR_CMN_ADDEDTIME) != 0 else {
+        return nil
+    }
+    return buf.withUnsafeBytes {
+        $0.load(fromByteOffset: 4 + MemoryLayout<attribute_set_t>.size, as: timespec.self)
+    }
 }
 
 func lstatEntry(_ path: String) -> Entry? {
@@ -80,7 +102,7 @@ func lstatEntry(_ path: String) -> Entry? {
     return Entry(
         type: st.st_mode & S_IFMT, size: st.st_size, mode: st.st_mode & 0o7777,
         flags: st.st_flags, mtime: st.st_mtimespec, birth: st.st_birthtimespec,
-        xattrs: xattrNames(path), acl: aclText(path))
+        added: addedTime(path), xattrs: xattrNames(path), acl: aclText(path))
 }
 
 func aclText(_ path: String) -> String {
@@ -121,8 +143,8 @@ func walk(_ root: String) -> [String] {
 
 func join(_ root: String, _ rel: String) -> String { rel.isEmpty ? root : root + "/" + rel }
 
-/// Set one common time attribute (ATTR_CMN_CRTIME or ATTR_CMN_MODTIME) without following
-/// symlinks.
+/// Set one common time attribute (ATTR_CMN_CRTIME, ATTR_CMN_MODTIME or ATTR_CMN_ADDEDTIME)
+/// without following symlinks.
 func setTime(_ path: String, _ attr: Int32, _ ts: timespec) -> Bool {
     var attrs = attrlist()
     attrs.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
@@ -150,6 +172,7 @@ func withUnlocked(_ path: String, _ body: () -> Bool) -> Bool {
 func setBirth(_ path: String, _ s: Entry) -> Bool {
     withUnlocked(path) {
         if s.type == S_IFLNK && !setTime(path, ATTR_CMN_MODTIME, s.mtime) { return false }
+        if let added = s.added, !setTime(path, ATTR_CMN_ADDEDTIME, added) { return false }
         return setTime(path, ATTR_CMN_CRTIME, s.birth)
     }
 }
@@ -232,6 +255,7 @@ func differences(_ s: Entry, _ d: Entry, _ name: String) -> [String] {
     // Compare whole seconds: HFS+ keeps only seconds.
     if s.type != S_IFDIR && s.mtime.tv_sec != d.mtime.tv_sec { out.append("mtime: \(name)") }
     if s.birth.tv_sec != d.birth.tv_sec { out.append("birth: \(name)") }
+    if let a = s.added, let b = d.added, a.tv_sec != b.tv_sec { out.append("added: \(name)") }
     if s.xattrs != d.xattrs { out.append("xattr: \(name) \(s.xattrs) vs \(d.xattrs)") }
     if s.acl != d.acl { out.append("acl: \(name)") }
     return out
@@ -461,8 +485,7 @@ func finishFolder(_ from: String, _ to: String, _ s: Entry) -> Bool {
     let flags = copyfile_flags_t(COPYFILE_XATTR | COPYFILE_STAT | COPYFILE_NOFOLLOW)
     guard copyfile(from, to, nil, flags) == 0 else { return false }
     return withUnlocked(to) {
-        setTime(to, ATTR_CMN_MODTIME, s.mtime) && setTime(to, ATTR_CMN_CRTIME, s.birth)
-            && copyACL(from, to)
+        setTime(to, ATTR_CMN_MODTIME, s.mtime) && setBirth(to, s) && copyACL(from, to)
     }
 }
 

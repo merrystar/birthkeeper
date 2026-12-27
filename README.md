@@ -104,7 +104,7 @@ the destination keep their own metadata and are not checked.
 
 - `restore` writes the creation dates of a source tree onto a copy that already exists.
 - `verify` compares type, size, permissions, flags, modification and creation dates (whole
-  seconds), extended-attribute names and ACLs, and reports missing and extra entries. File
+  seconds), Finder's Date Added, extended-attribute names and ACLs, and reports missing and extra entries. File
   contents are **not** read unless `--verify-content` is given, which byte-compares every file
   with the cache bypassed. Exit status is 1 if anything differs.
 

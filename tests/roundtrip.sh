@@ -9,6 +9,24 @@ trap 'for m in $T/mnt*(N); do hdiutil detach -quiet $m 2>/dev/null || true; done
 B=$T/birthkeeper
 swiftc -O -o $B $HERE/../birthkeeper.swift
 
+# Helpers for Finder's "Date Added", which no stock tool reads or writes.
+cat > $T/added.swift <<'EOF'
+import Darwin
+import Foundation
+let a = CommandLine.arguments
+var attrs = attrlist()
+attrs.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+attrs.commonattr = attrgroup_t(bitPattern: ATTR_CMN_ADDEDTIME)
+if a.count == 3 {  // added <path> <epoch>: set
+    var t = timespec(tv_sec: Int(a[2])!, tv_nsec: 0)
+    exit(setattrlist(a[1], &attrs, &t, MemoryLayout<timespec>.size, UInt32(FSOPT_NOFOLLOW)))
+}
+var buf = [UInt8](repeating: 0, count: 32)  // added <path>: print the epoch
+guard getattrlist(a[1], &attrs, &buf, buf.count, UInt32(FSOPT_NOFOLLOW)) == 0 else { exit(1) }
+print(buf.withUnsafeBytes { $0.load(fromByteOffset: 4, as: timespec.self) }.tv_sec)
+EOF
+swiftc -O -o $T/added $T/added.swift
+
 fail() { print -u2 "FAIL: $*"; exit 1 }
 birth() { stat -f %SB -t %Y-%m-%d "$1" }
 
@@ -25,6 +43,7 @@ touch -mt 202105060708.09 "$S/a b.txt"
 SetFile -d '01/02/2020 03:04:05' "$S/a b.txt"
 SetFile -d '03/04/2019 05:06:07' "$S/하위 폴더"
 SetFile -d '05/06/2018 07:08:09' "$S"
+for p in "a b.txt" "하위 폴더" "하위 폴더/한글 파일.sh"; do $T/added "$S/$p" 1577840400; done
 
 # 1. pack directly, unpack, verify
 $B pack "$S" $T/direct.sparseimage
@@ -35,6 +54,9 @@ $B verify --verify-content "$S" "$T/out1/테스트 폴더"
 [[ $(birth "$T/out1/테스트 폴더/a b.txt") == 2020-01-02 ]] || fail "file birth date lost"
 [[ $(birth "$T/out1/테스트 폴더/하위 폴더") == 2019-03-04 ]] || fail "folder birth date lost"
 [[ $(stat -f %Sf "$T/out1/테스트 폴더/하위 폴더/한글 파일.sh") == *hidden* ]] || fail "hidden flag lost"
+for p in "a b.txt" "하위 폴더" "하위 폴더/한글 파일.sh"; do
+  [[ $($T/added "$T/out1/테스트 폴더/$p") == 1577840400 ]] || fail "date added lost: $p"
+done
 
 # 2. pack --via a staging dir, with byte-for-byte checks
 mkdir $T/stage $T/final
@@ -59,6 +81,7 @@ $B unpack $T/direct.sparseimage $T/out1 --merge
 [[ $(cat "$D/new-local.txt") == mine ]] || fail "merge touched a local-only file"
 [[ -f "$D/하위 폴더/한글 파일.sh" ]] || fail "merge did not restore a missing file"
 [[ $(birth "$D/a b (from archive).txt") == 2020-01-02 ]] || fail "merge lost the birth date"
+[[ $($T/added "$D/하위 폴더/한글 파일.sh") == 1577840400 ]] || fail "merge lost the date added"
 
 # 5. verify catches a changed creation date
 SetFile -d '01/01/2025 00:00:00' "$D/하위 폴더/한글 파일.sh"
