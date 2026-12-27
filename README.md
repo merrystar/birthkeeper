@@ -21,9 +21,9 @@ Tested on macOS 26 (APFS internal SSD, HFS+ external HDD):
 | Time Machine (APFS backups) | kept | off by up to ~60 ns |
 | **birthkeeper** | kept | **exact, to the nanosecond** |
 
-birthkeeper copies with `ditto`, writes every original creation date back with
-`setattrlist(ATTR_CMN_CRTIME)`, then verifies the result. Finder tags and other extended
-attributes, flags (e.g. hidden), permissions, symlinks and modification dates are kept too.
+birthkeeper copies every item with `copyfile(3)`, writes the dates and everything else
+`copyfile` leaves out or changes, then verifies the result. See
+[What is kept](#what-is-kept).
 
 It packs a folder into a single APFS **sparse image** (`.sparseimage`). That is handy for
 archiving folders full of small files onto a spinning disk: the HDD sees one large file
@@ -102,18 +102,36 @@ the destination keep their own metadata and are not checked.
 
 ### restore / verify
 
-- `restore` writes the creation dates of a source tree onto a copy that already exists.
-- `verify` compares type, size, permissions, flags, modification and creation dates (whole
-  seconds), Finder's Date Added, extended-attribute names and ACLs, and reports missing and extra entries. File
-  contents are **not** read unless `--verify-content` is given, which byte-compares every file
-  with the cache bypassed. Exit status is 1 if anything differs.
+- `restore` writes the creation dates and Date Added of a source tree onto a copy that already
+  exists.
+- `verify` compares everything listed in [What is kept](#what-is-kept) (dates in whole
+  seconds), and reports missing and extra entries. File contents are **not** read unless
+  `--verify-content` is given, which byte-compares every file with the cache bypassed. Exit
+  status is 1 if anything differs.
 
 Directory modification dates are not compared (they change while children are written).
+
+## What is kept
+
+- dates: created, modified, and Finder's Date Added
+- extended attributes with their exact values: Finder tags, comments and info, resource forks,
+  where-from URLs, and quarantine (`ditto` and `copyfile` erase its download time and app)
+- permissions including the sticky bit, group, ACLs, and flags (hidden, locked, ...)
+- symlinks, hard links inside the folder, fifos, holes in sparse files, APFS compression
+
+Not kept:
+
+- the owner: copies belong to you, and only groups you are a member of can be set
+- the last-access date, and the sharing of disk blocks between APFS clones
+- sockets and devices: they cannot be copied, so `pack` reports them and fails
+
+A folder that cannot be read stops the command instead of being skipped.
 
 ## Measurements
 
 `pack` with default checks on a MacBook Air (M5), from the internal SSD to a 3.5" USB HDD
-(HFS+). Each time is the whole command, end to end.
+(HFS+). Each time is the whole command, end to end. Measured with an earlier version that
+copied with `ditto`.
 
 | Folder | Method | Time | HDD reads | HDD writes |
 |---|---|---|---|---|
@@ -136,18 +154,18 @@ receives one sequential copy of the finished image, so it is almost never read f
 
 ## Edge cases
 
-- `ditto` silently overwrites files when merging into an existing folder, so `--merge`
-  copies file by file with `copyfile(3)` and never overwrites.
-- `ditto` does not preserve symlink modification dates; `restore` sets them too.
+- `ditto` does not copy the folder: it resets dates, fills the holes of sparse files with real zeros,
+  overwrites silently when merging, and stops at a file whose ACL denies delete.
+- Disk images ignore file ownership by default, which loses the group and the sticky bit, so
+  images are attached with `-owners on`. An image that belongs to another user is attached
+  without it, so that its private files stay readable.
 - Setting a modification date older than the creation date drags the creation date down
   with it, so the modification date is always written first.
 - macOS adds `com.apple.provenance` to copies; `verify` ignores it so it is not reported
   as a difference. The system's own `tracked` flag is ignored too.
 - The dates and ACL of a locked item cannot be changed, so the copy is unlocked for a moment
   and locked again.
-- `ditto` stops at a file whose ACL denies delete, so ACLs are left out of the copy and set at
-  the end.
-- Hard links become separate files (Finder does the same).
+- Making a hard link resets the file's Date Added, so it is written again afterwards.
 - HFS+ stores timestamps in whole seconds (and only until February 2040); APFS stores
   nanoseconds. This is why `verify` compares whole seconds.
 

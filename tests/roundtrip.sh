@@ -93,6 +93,7 @@ mkdir -p $S2/{tagged,mode/readonly,locked,acl}
 for d in tagged mode mode/readonly locked acl; do print data > $S2/$d/f.txt; done
 xattr -w com.apple.metadata:_kMDItemUserTags '("Red\n6")' $S2/tagged
 xattr -w com.apple.quarantine '0081;5f000000;Safari;' $S2/tagged
+xattr -w com.apple.quarantine '0081;5f000000;Safari;' $S2/tagged/f.txt; chmod 444 $S2/tagged/f.txt
 chflags hidden $S2/tagged
 chmod +a "everyone deny delete" $S2/acl/f.txt
 chmod +a "everyone deny delete,writeattr,add_file" $S2/acl
@@ -106,6 +107,9 @@ $B unpack $T/meta.sparseimage $T/out3 --merge
 for o in $T/out2/meta $T/out3/meta; do
   # Checked without birthkeeper's own verify.
   [[ $(xattr $o/tagged) == *_kMDItemUserTags*quarantine* ]] || fail "folder xattrs lost: $o"
+  for p in tagged tagged/f.txt; do
+    [[ $(xattr -p com.apple.quarantine $o/$p) == '0081;5f000000;Safari;' ]] || fail "quarantine rewritten: $o/$p"
+  done
   [[ $(stat -f %Sf $o/tagged) == *hidden* ]] || fail "folder hidden flag lost: $o"
   [[ $(stat -f %Lp $o/mode) == 775 ]] || fail "folder mode lost: $o"
   [[ $(stat -f %Lp $o/mode/readonly) == 555 ]] || fail "read-only folder mode lost: $o"
@@ -118,6 +122,53 @@ done
 mkdir $T/two; mkdir $T/two/{a,b}
 hdiutil create -quiet -srcfolder $T/two -fs APFS -format UDRO $T/two.dmg
 if $B unpack $T/two.dmg $T/out1 2>/dev/null; then fail "unpack accepted an image with two folders"; fi
+if hdiutil info | grep -qF $T/; then fail "image left mounted"; fi
+
+# 8. everything else a file can carry: holes, hard links, compression, resource fork, Finder
+#    info, xattr values, group, sticky bit, a fifo, an inherited ACL, names in NFD
+S3=$T/src/.full
+mkdir -p $S3/{sub/deep,empty}
+print hello > $S3/plain.txt; ln $S3/plain.txt $S3/sub/hard.txt; : > $S3/empty.txt
+dd if=/dev/zero of=$S3/sparse.bin bs=1 count=0 seek=50m 2>/dev/null; print tail >> $S3/sparse.bin
+{ repeat 20000 print abcabcabc } > $T/big.txt; ditto --hfsCompression $T/big.txt $S3/packed.txt
+compressed() { (( $(stat -f %f "$1") & 0x20 )) }  # UF_COMPRESSED
+compressed $S3/packed.txt || fail "test setup: file is not compressed"
+print data > $S3/fork.txt; xattr -w com.apple.ResourceFork forkbytes $S3/fork.txt
+xattr -wx com.apple.FinderInfo 0000000000000000040C00000000000000000000000000000000000000000000 $S3/plain.txt
+xattr -w com.example.note "some value" $S3/sub
+print x > "$S3/$(printf 'cafe\xcc\x81.txt')"; mkfifo $S3/fifo
+ln -s plain.txt $S3/link; touch -h -t 201905050505 $S3/link
+chgrp -R staff $S3; chgrp everyone $S3/sub/deep $S3/empty.txt; chmod 1755 $S3/sub
+$B pack $S3 $T/full.sparseimage
+mkdir -p $T/out4 $T/out5/.full
+chmod +a "everyone allow read,file_inherit,directory_inherit" $T/out4 $T/out5/.full
+$B unpack $T/full.sparseimage $T/out4
+$B unpack $T/full.sparseimage $T/out5 --merge
+for o in $T/out4/.full $T/out5/.full; do
+  (( $(stat -f %b $o/sparse.bin) < 1000 )) || fail "holes filled: $o"
+  [[ $(stat -f %i $o/plain.txt) == $(stat -f %i $o/sub/hard.txt) ]] || fail "hard link lost: $o"
+  compressed $o/packed.txt || fail "compression lost: $o"
+  cmp $T/big.txt $o/packed.txt || fail "compressed content differs: $o"
+  [[ $(xattr -p com.apple.ResourceFork $o/fork.txt) == forkbytes ]] || fail "resource fork lost: $o"
+  [[ $(xattr -p com.example.note $o/sub) == "some value" ]] || fail "xattr value lost: $o"
+  [[ $(stat -f %Sg $o/sub/deep) == everyone && $(stat -f %Sg $o/empty.txt) == everyone ]] || fail "group lost: $o"
+  [[ $(stat -f %p $o/sub) == 41755 ]] || fail "sticky bit lost: $o"
+  [[ -p $o/fifo ]] || fail "fifo lost: $o"
+  [[ $(ls -le $o/plain.txt) != *inherited* ]] || fail "ACL inherited from the new parent: $o"
+  [[ $(stat -f %Sm -t %Y-%m-%d $o/link) == 2019-05-05 ]] || fail "symlink date lost: $o"
+done
+
+# 9. verify notices each kind of damage
+D=$T/out4/.full
+damaged() { local out; out=$($B verify $S3 $D 2>&1) && fail "verify missed: $1"; [[ $out == *"$1: "* ]] || fail "verify did not name: $1" }
+$B verify $S3 $D
+xattr -w com.example.note other $D/sub; damaged "xattr value"; xattr -w com.example.note "some value" $D/sub
+chgrp staff $D/sub/deep; damaged group; chgrp everyone $D/sub/deep
+cat $D/sparse.bin > $T/dense; cat $T/dense > $D/sparse.bin; damaged holes
+
+# 10. a folder that cannot be read stops pack instead of being skipped
+mkdir $T/src/closed; mkdir $T/src/closed/no; chmod 000 $T/src/closed/no
+if $B pack $T/src/closed $T/closed.sparseimage 2>/dev/null; then fail "pack skipped an unreadable folder"; fi
 if hdiutil info | grep -qF $T/; then fail "image left mounted"; fi
 
 print "all tests passed"
